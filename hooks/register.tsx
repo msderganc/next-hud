@@ -9,13 +9,22 @@ const cacheAt = atom({ plugin: 'next-hud', key: 'cacheAt' } as const, null)
 const now = atom({ plugin: 'next-hud', key: 'now' } as const, 0)
 
 const SYSTEM = `You suggest what the user should do next in a coding session.
-Read the assistant's last reply and give up to 3 short next steps the user
-would likely ask for, each an imperative phrase of at most 8 words.
+Work out what the user is ultimately trying to achieve from what they have
+asked for, then read the assistant's last reply to see where that stands.
+Give up to 3 short next steps, each an imperative phrase of at most 8 words,
+that move the larger goal forward: what is still missing, what could break for
+real use, what the work unlocks next. Skip small follow-ups to the last reply's
+details, like rerunning, rechecking or restating what it just did, unless the
+reply says something failed or is unverified.
 Each step is a prompt the user sends to the assistant, so suggest only work
 the assistant can do itself. Leave out steps the reply says the user must do
 (signing in, clicking in a browser or another app, approving, deciding), and
 anything the reply says the assistant will not or cannot do.
 Answer with one step per line, no numbering, no other text.`
+
+// The session's latest prompts, so suggestions can see past the last reply.
+const ASKS_KEPT = 8
+let asks: string[] = []
 
 const BAR = 8
 
@@ -55,7 +64,6 @@ export const span = (ms: number, wholeHours = false) => {
   return `${secs}s`
 }
 
-// Any usage above zero shows at least one cell, so low readings stay visible.
 // Local clock time: "11:30pm", or "11pm" on the hour.
 export const clock = (ms: number) => {
   const d = new Date(ms)
@@ -68,11 +76,27 @@ export const clock = (ms: number) => {
 export const weekday = (ms: number) =>
   ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(ms).getDay()]
 
-const fill = (pct: number) =>
-  pct > 0 ? Math.max(1, Math.min(BAR, Math.round((pct / 100) * BAR))) : 0
+const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
 
-const tone = (pct: number) =>
-  pct >= 95 ? 'error' : pct >= 50 ? 'warning' : 'success'
+// The filled part of a bar, in eighths of a cell, so 9% and 18% look different.
+// Any usage above zero shows at least one eighth.
+export const fill = (pct: number) => {
+  const eighths = pct > 0 ? Math.max(1, Math.min(BAR * 8, Math.round((pct / 100) * BAR * 8))) : 0
+  const whole = Math.floor(eighths / 8)
+  const part = EIGHTHS[eighths % 8]
+
+  return { solid: '█'.repeat(whole) + part, empty: '░'.repeat(BAR - whole - (part ? 1 : 0)) }
+}
+
+const DARK_GREEN = '#1a7f37'
+const GREEN = '#3fb950'
+const YELLOW = '#d4a72c'
+const ORANGE = '#f0883e'
+const RED = '#f85149'
+
+// How full a bar is, for the ones with no reset to pace against, like context.
+export const tone = (pct: number) =>
+  pct >= 85 ? RED : pct >= 70 ? ORANGE : pct >= 50 ? YELLOW : pct >= 25 ? GREEN : DARK_GREEN
 
 const WINDOW_MS: Record<string, number> = {
   five_hour: 5 * 3_600_000,
@@ -85,11 +109,11 @@ const isMonthly = (r: RateLimit) => r.kind === 'spend_limit' || r.kind.includes(
 // Pace: the share of the limit used over the share of the window gone.
 // 1 means it runs out right as the window resets.
 const PACE = [
-  { below: 0.75, color: '#1a7f37' }, // dark green: more will be left
-  { below: 1.0, color: '#3fb950' }, // green: on track
-  { below: 1.15, color: '#d4a72c' }, // yellow: close
-  { below: 1.5, color: '#f0883e' }, // orange: over
-  { below: Infinity, color: '#f85149' }, // red: way over
+  { below: 0.75, color: DARK_GREEN }, // more will be left
+  { below: 1.0, color: GREEN }, // on track
+  { below: 1.15, color: YELLOW }, // close
+  { below: 1.5, color: ORANGE }, // over
+  { below: Infinity, color: RED }, // way over
 ] as const
 
 export const paceTone = (r: RateLimit, at: number) => {
@@ -186,6 +210,8 @@ export const register: Register = (on, options) => {
     if (list.length > 0 && digit === '0') return { drop: 'Next steps dismissed.' }
     const step = /^[1-3]$/.test(digit) ? list[Number(digit) - 1] : undefined
 
+    asks = [...asks, (step ?? e.text).slice(0, 500)].slice(-ASKS_KEPT)
+
     return next(step ? { ...e, text: step } : e)
   }).catch(($, e, next) => next(e))
 
@@ -204,7 +230,7 @@ export const register: Register = (on, options) => {
         .complete({
           model: 'haiku',
           system: SYSTEM,
-          prompt: e.answer.slice(-6000),
+          prompt: `What the user has asked for, oldest first:\n${asks.map(ask => `- ${ask}`).join('\n')}\n\nThe assistant's last reply:\n${e.answer.slice(-6000)}`,
           maxTokens: 200,
         })
         .then(r => {
@@ -244,8 +270,8 @@ export const register: Register = (on, options) => {
       node: (
         <Text>
           <Text dimColor>{label} </Text>
-          <Text color={color}>{'█'.repeat(fill(pct))}</Text>
-          <Text dimColor>{'░'.repeat(BAR - fill(pct))}</Text>
+          <Text color={color}>{fill(pct).solid}</Text>
+          <Text dimColor>{fill(pct).empty}</Text>
           <Text dimColor>{tail}</Text>
         </Text>
       ),
@@ -274,12 +300,12 @@ export const register: Register = (on, options) => {
         : []
 
     const cache = (): Segment[] => {
-      if (e.props.isWorking) return [plain('live', 'success')]
+      if (e.props.isWorking) return [plain('live', GREEN)]
       if (cached === null) return []
       const left = cached + ttlMs - at
-      if (left <= 0) return [plain('cold', 'error')]
+      if (left <= 0) return [plain('cold', RED)]
 
-      return [plain(span(left), left < ttlMs / 5 ? 'warning' : 'success')]
+      return [plain(span(left), left < ttlMs / 5 ? YELLOW : GREEN)]
     }
 
     // Extra usage stands in when the plan reports no weekly or monthly limit.
@@ -288,7 +314,7 @@ export const register: Register = (on, options) => {
     )
     const extra = (spent: number | undefined): Segment[] => {
       if (hasPeriodLimit || !spent || spent <= 0) return []
-      if (monthlyLimit <= 0) return [plain(`extra $${Math.round(spent)}`, 'success')]
+      if (monthlyLimit <= 0) return [plain(`extra $${Math.round(spent)}`, GREEN)]
       const pct = (spent / monthlyLimit) * 100
 
       return [bar('extra', pct, ` $${Math.round(spent)}/$${monthlyLimit}`, monthTone(pct, at))]
@@ -300,7 +326,7 @@ export const register: Register = (on, options) => {
       ? pack(
           [
             [
-              plain(`$${(u.cost?.usd ?? 0).toFixed(2)}`, 'success'),
+              plain(`$${(u.cost?.usd ?? 0).toFixed(2)}`, GREEN),
               ...(ctx
                 ? [bar('c', ctx.percent ?? 0, '')]
                 : []),

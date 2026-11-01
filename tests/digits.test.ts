@@ -43,3 +43,28 @@ test('a bare digit prompt picks that next step', async ($, on) => {
   const dismissed = await typed('0')
   expect(dismissed.drop).toBe('Next steps dismissed.')
 })
+
+test('suggestions see what was asked earlier, not only the last reply', async ($, on) => {
+  let prompt = ''
+  on('model.complete', (_, e) => {
+    prompt = e.prompt
+    return { value: { isAnswered: true, text: 'Ship it', usage: ZERO } }
+  })
+  on('turn.complete', () => ({ text: '' }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.prompt.submit({ text: 'build a usage band', wait: false, origin: { kind: 'composer' } })
+  await $.prompt.submit({ text: 'fix the colors', wait: false, origin: { kind: 'composer' } })
+  await $.turn.complete({
+    reason: 'answer',
+    answer: 'Colors fixed.',
+    durationMs: 1,
+    isAborted: false,
+    turnId: 't',
+    usage: { ...ZERO, model: 'x' },
+  })
+  for (let i = 0; i < 50 && prompt === ''; i++) await Promise.resolve()
+
+  expect(prompt).toContain('- build a usage band\n- fix the colors')
+  expect(prompt).toContain('Colors fixed.')
+})
